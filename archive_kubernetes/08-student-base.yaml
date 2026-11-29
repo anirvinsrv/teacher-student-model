@@ -1,0 +1,44 @@
+# S-BASE (control): resenc-pocket trained by plain MIST from random weights,
+# no MISFIT, no teacher. Shows what MIST alone achieves with the small model.
+# Same folds, data, patch and schedule as every other student.
+# Run 06-finalize with RUN=student-base afterwards.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: student-base
+  namespace: mist-kd
+spec:
+  completionMode: Indexed
+  completions: 5
+  parallelism: 5
+  backoffLimit: 10
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              J="${JOB_COMPLETION_INDEX}"; R=/work/runs/student-base
+              RESUME=""; [ -f "$R/checkpoints/fold_${J}_checkpoint.pt" ] && RESUME="--resume"
+              mist_train --numpy /work/numpy --results "$R" \
+                --model resenc-pocket --patch-size 128 128 128 --folds "$J" \
+                $RESUME
+          env:
+            - {name: TMPDIR, value: /tmp}
+          resources:
+            limits: {nvidia.com/gpu: 1}
+            requests: {cpu: "8", memory: 32Gi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}

@@ -1,0 +1,54 @@
+# Plan once, preprocess once, and give teacher and students IDENTICAL configs.
+# - mist_analyze: spacing, CT window, folds -> /work/runs/base/config.json
+# - fix spacing, patch, batch, precision by hand (MIST 3.0 would otherwise plan
+#   patch/batch at the first mist_train, separately in every parallel fold job)
+# - mist_preprocess: NumPy arrays shared by every run
+# - copy config.json + *paths.csv into each run folder (same folds everywhere)
+# TBD: spacing 1x1x1 mm and patch 128^3 match nnFoundationCNN's six stages;
+#      change SPACING/PATCH below if you decide otherwise.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: mist-plan
+  namespace: mist-kd
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              mist_analyze --data /work/data/liver_mist/dataset.json \
+                           --results /work/runs/base --num-workers-analyze 8
+              python - <<'EOF'
+              import json
+              p = "/work/runs/base/config.json"
+              c = json.load(open(p))
+              c["spatial_config"]["target_spacing"] = [1.0, 1.0, 1.0]   # SPACING
+              c["spatial_config"]["patch_size"] = [128, 128, 128]       # PATCH
+              c["training"]["batch_size_per_gpu"] = 2
+              c["training"]["amp"] = True       # BF16 where supported; fixed, not "auto"
+              c["training"]["compile"] = False  # needed for attention transfer hooks
+              json.dump(c, open(p, "w"), indent=2)
+              EOF
+              mist_preprocess --results /work/runs/base --numpy /work/numpy \
+                              --num-workers-preprocess 8
+              for d in teacher student-base student-mae student-kd student-mae-kd; do
+                mkdir -p /work/runs/$d
+                cp /work/runs/base/config.json /work/runs/base/*paths.csv /work/runs/$d/
+              done
+              echo "planning done"
+          env: [{name: TMPDIR, value: /tmp}]
+          resources:
+            requests: {cpu: "8", memory: 32Gi}
+          volumeMounts: [{name: work, mountPath: /work}]
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}

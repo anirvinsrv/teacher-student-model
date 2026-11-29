@@ -1,0 +1,24 @@
+# Never commit data, results, environments or secrets.
+*.nii
+*.nii.gz
+*.npy
+*.pt
+*.pth
+*.parquet
+*.tar
+*.zip
+venv/
+mist_kd_work/
+runs/
+runs_smoke/
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+.env
+*token*
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc

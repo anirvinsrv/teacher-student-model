@@ -1,0 +1,26 @@
+# Namespace and one shared, ReadWriteMany volume that every job mounts at /work.
+# Layout on the volume (created by the jobs):
+#   /work/data/liver_mist/      LiTS in MIST format (dataset.json + patient folders)
+#   /work/data/unlabeled.csv    CSV with a "path" column of unlabeled NIfTI scans
+#   /work/models/nnFoundationCNN/checkpoint_final.pth
+#   /work/numpy/                MIST-preprocessed arrays (shared by teacher and students)
+#   /work/runs/{base,misfit-teacher,teacher,misfit-student,
+#               student-base,student-mae,student-kd,student-mae-kd,ranking}
+# TBD: set storageClassName to an RWX class on your cluster (NFS, CephFS,
+# AWS EFS, GCP Filestore, Azure Files...) and size it for your data.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: mist-kd
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mist-work
+  namespace: mist-kd
+spec:
+  accessModes: ["ReadWriteMany"]
+  storageClassName: TBD-rwx-storage-class
+  resources:
+    requests:
+      storage: 500Gi

@@ -1,0 +1,30 @@
+# Run once after ALL fold pods of a training job have finished:
+# aggregates out-of-fold predictions into results.csv (and runs test-set
+# inference if a test set is configured). Used five times by run_pipeline.sh
+# with RUN=teacher, student-base, student-mae, student-kd and student-mae-kd
+# (the job name gets the RUN suffix via sed).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: finalize-RUN
+  namespace: mist-kd
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["mist_finalize"]
+          args: ["--results", "/work/runs/RUN", "--num-workers-evaluate", "4"]
+          env: [{name: TMPDIR, value: /tmp}]
+          resources:
+            limits: {nvidia.com/gpu: 1}
+            requests: {cpu: "8", memory: 32Gi}
+          volumeMounts: [{name: work, mountPath: /work}]
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}

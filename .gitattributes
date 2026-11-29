@@ -1,0 +1,8 @@
+# Keep Linux line endings for everything that runs on the VM, even if the
+# repository is edited on Windows (Windows line endings break bash scripts).
+*.sh    text eol=lf
+*.py    text eol=lf
+*.toml  text eol=lf
+*.md    text eol=lf
+Dockerfile text eol=lf
+*.pdf   binary

@@ -1,0 +1,37 @@
+# Compare the teacher and the four students case by case,
+# with pairwise Wilcoxon significance tests.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: rank
+  namespace: mist-kd
+spec:
+  backoffLimit: 1
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              mkdir -p /work/runs/ranking
+              mist_rank --results /work/runs/teacher/results.csv \
+                                  /work/runs/student-base/results.csv \
+                                  /work/runs/student-mae/results.csv \
+                                  /work/runs/student-kd/results.csv \
+                                  /work/runs/student-mae-kd/results.csv \
+                        --names teacher student-base student-mae student-kd student-mae-kd \
+                        --output-csv /work/runs/ranking/summary.csv \
+                        --output-detailed-csv /work/runs/ranking/per_metric.csv \
+                        --significance-csv /work/runs/ranking/significance.csv
+          resources:
+            requests: {cpu: "2", memory: 8Gi}
+          volumeMounts: [{name: work, mountPath: /work}]
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}

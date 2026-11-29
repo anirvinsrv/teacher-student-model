@@ -1,0 +1,446 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath,amssymb,bm}
+\usepackage[margin=2.1cm]{geometry}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{booktabs,array,enumitem,longtable}
+\usepackage[most]{tcolorbox}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc}
+\usepackage[hidelinks]{hyperref}
+\usepackage[htt]{hyphenat}
+\setlength{\parskip}{5pt}\setlength{\parindent}{0pt}
+\sloppy\setlength{\emergencystretch}{3em}
+\renewcommand{\arraystretch}{1.25}
+\renewcommand{\theequation}{T\arabic{equation}}
+
+\tcbset{idea/.style={colback=green!4,colframe=green!45!black,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries}}
+\tcbset{warn/.style={colback=orange!5,colframe=orange!70!black,boxrule=0.6pt,arc=2pt,left=6pt,right=6pt,top=4pt,bottom=4pt,fonttitle=\bfseries}}
+\tcbset{key/.style={colback=blue!3,colframe=MidnightBlue,boxrule=0.9pt,arc=2pt,left=6pt,right=6pt,top=5pt,bottom=5pt,fonttitle=\bfseries}}
+\lstset{basicstyle=\ttfamily\footnotesize,breaklines=true,frame=single,columns=fullflexible,
+  backgroundcolor=\color{gray!6},rulecolor=\color{gray!40},keepspaces=true,showstringspaces=false}
+\newcommand{\cmd}[1]{\texttt{#1}}
+\newcommand{\had}{\odot}
+\newcommand{\E}{\mathbb{E}}
+
+\title{\textbf{Teacher--Student Distillation with nnFoundationCNN, MIST and MISFIT}\\[3pt]
+\large Feasibility, mathematical formalism, and step-by-step execution on Kubernetes}
+\author{MIST + MISFIT liver-tumor project}
+\date{19 November 2026 (MISFIT now required). Checked against MIST 3.0.0rc0 (commit \texttt{42500f2}) and MISFIT 0.2.0-alpha (commit \texttt{0ce2658})}
+
+\begin{document}
+\maketitle
+
+\begin{tcolorbox}[key,title=The short answer]
+\textbf{Yes, this is possible, but neither MIST nor MISFIT does teacher--student training out of the box.} I searched both repositories: they contain no distillation, teacher, or soft-label code. The plan therefore combines what the tools already do with two small pieces of new code, which are provided in this folder:
+\begin{itemize}[leftmargin=12pt,itemsep=1pt]
+\item \textbf{Teacher} (big, accurate): MIST's \cmd{resenc}, about 102M parameters, initialized from the public \textbf{nnFoundationCNN} weights and fine-tuned on LiTS. \emph{Already supported by MIST.}
+\item \textbf{Student} (small, fast): MIST's \cmd{resenc-pocket}, 32 channels everywhere, about 1.8M parameters. \emph{Already supported by MIST 3.0.}
+\item \textbf{Distillation}: the student learns from the expert labels \emph{and} from the teacher's soft predictions. \emph{New code:} \cmd{code/mist\_kd} (about 200 lines that plug into MIST's trainer).
+\item \textbf{MISFIT pretraining, required at two points}: MISFIT adapts the teacher (nnFoundationCNN) to your unlabelled liver CT, and pretrains the student's \cmd{resenc-pocket} encoder on the same scans. \emph{New code for the student:} \cmd{code/add\_misfit\_resenc\_pocket.py}, a few lines. The teacher uses MISFIT as-is.
+\item \textbf{Kubernetes}: one container image and 13 ready-to-edit job files in \cmd{k8s/}, with \cmd{run\_pipeline.sh} running them in order.
+\end{itemize}
+Nothing here has been run yet. The code was checked against the source of both tools and compiles, but it must be smoke-tested on a GPU before the real runs (Section~\ref{sec:smoke}).
+\end{tcolorbox}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{The idea in plain words}
+\begin{tcolorbox}[idea,title=Analogy]
+A senior radiologist (the \textbf{teacher}) has years of experience: nnFoundationCNN looked at 2.1 million scans, and was then trained on liver tumors. A trainee (the \textbf{student}) has a much smaller brain (1.8M vs 102M parameters) but must work fast on ordinary hardware. During training, the trainee sees each scan together with:
+\begin{itemize}[leftmargin=12pt,itemsep=1pt]
+\item the \textbf{answer key} (the expert's outline: each voxel is 100\% liver, tumor, or background), and
+\item the \textbf{senior's opinion} for every voxel, including uncertainty, for example ``70\% tumor, 25\% liver, 5\% background'' at a fuzzy edge.
+\end{itemize}
+The senior's uncertainty carries information that the answer key lacks: which voxels are genuinely ambiguous, and which wrong answers are ``nearly right''. This is called \emph{dark knowledge}. After training, only the trainee is used, so segmentation is fast.
+\end{tcolorbox}
+
+\textbf{Why this fits your goal.} You want a small model (fast and cheap) that is still accurate (low Dice loss). Small models trained only on 131 labelled scans can be limited. Distillation lets a small model borrow accuracy from a large one.
+
+\begin{tcolorbox}[idea,title=Where MISFIT and MIST meet: the student learns from two sources]
+\begin{itemize}[leftmargin=12pt,itemsep=1pt]
+\item \textbf{MISFIT} teaches what CT scans \emph{look like} (texture, organ edges, contrast) from \emph{unlabelled} scans, by filling in hidden cubes. Like the trainee first reading anatomy textbooks alone.
+\item \textbf{The teacher}, inside MIST training, teaches \emph{how to segment}. Like a tutor marking homework and explaining the near-misses.
+\item \textbf{MIST} is the machinery around both: planning, preprocessing, training, cross-validation, evaluation, ranking.
+\end{itemize}
+MISFIT is used \textbf{twice}: (1) it adapts nnFoundationCNN to liver CT before the teacher is fine-tuned, and (2) it pretrains the student's encoder before distillation. The hand-off between the tools is just a file: MISFIT writes \cmd{models/encoder\_weights.pt} and \cmd{config.json}; MIST reads them with \cmd{--pretrained-weights} and \cmd{--pretrained-config}.
+\end{tcolorbox}
+
+\textbf{Why \cmd{resenc} and \cmd{resenc-pocket}.} MIST builds both from the same code. They have identical stages, strides, kernels and residual blocks (1, 3, 4, 6, 6, 6 per stage); only the channel widths differ. So the teacher's and the student's feature maps have the \emph{same sizes at every level}, which makes feature-level distillation simple (Section~\ref{sec:at}).
+
+%=====================================================================
+\section{The whole pipeline}
+\begin{center}
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, minimum height=11mm, text width=27mm},
+  data/.style={box, fill=gray!10},
+  teach/.style={box, fill=orange!15, draw=orange!70!black},
+  stud/.style={box, fill=teal!12, draw=teal!70!black},
+  opt/.style={box, dashed, fill=white},
+  arr/.style={-{Stealth[length=2.2mm]}, thick}]
+\node[data] (nnf) at (0,0) {nnFoundationCNN\\(public, 2.1M scans)};
+\node[teach] (adapt) at (3.4,0) {\textbf{MISFIT} continued\\MAE on your\\unlabelled CT};
+\node[teach] (tt) at (6.8,0) {\textbf{MIST train}\\teacher \texttt{resenc}\\5 folds on LiTS};
+\node[teach] (tm) at (10.2,0) {Teacher fold\\models $f_{\psi_j^\ast}$};
+\node[data] (lits) at (3.4,-2.3) {LiTS labelled CT\\\texttt{mist\_analyze}\\+ \texttt{preprocess}};
+\node[stud] (sp) at (6.8,-4.4) {\textbf{MISFIT} MAE\\student \texttt{resenc-pocket}\\on unlabelled CT};
+\node[stud] (kd) at (10.2,-2.3) {\textbf{MIST train + KD}\\student \texttt{resenc-pocket}\\5 folds};
+\node[stud] (ev) at (13.6,-2.3) {\texttt{mist\_finalize}\\\texttt{mist\_rank}\\student only at use};
+\draw[arr] (nnf) -- (adapt); \draw[arr] (adapt) -- (tt); \draw[arr] (tt) -- (tm);
+\draw[arr] (lits) -- (tt); \draw[arr] (lits) -- (kd);
+\draw[arr] (tm) -- node[right,font=\scriptsize,align=left]{soft predictions\\(frozen teacher)} (kd);
+\draw[arr] (sp) -| node[pos=0.75,right,font=\scriptsize]{encoder init.} (kd);
+\draw[arr] (kd) -- (ev);
+\end{tikzpicture}}
+\end{center}
+Orange: teacher lane. Teal: student lane. MISFIT appears once in each lane; MIST does everything else. This is the main method (\textsc{s-mae-kd}). The three control students (Section~\ref{sec:design}) run the teal lane with the MISFIT arrow, the teacher arrow, or both removed.
+
+%=====================================================================
+\section{Mathematical formalism}\label{sec:math}
+The equations are numbered (T1), (T2), \ldots\ to keep them separate from the paper's.
+
+\subsection{Notation}
+\begin{longtable}{@{}>{\raggedright}p{2.9cm}p{12.7cm}@{}}
+\toprule
+Symbol & Meaning \\ \midrule
+$x$ & a training patch (e.g.\ $128^3$ voxels, 1 channel), preprocessed by MIST \\
+$y$ & its one-hot label map: $y_{v,c}=1$ if voxel $v$ has class $c$ (0 background, 1 liver, 2 tumor) \\
+$V$, $C$ & number of voxels in the patch; number of classes ($C=3$) \\
+$f_{\bm\psi}$ & the \textbf{teacher} network (\cmd{resenc}) with weights $\bm\psi$ \\
+$g_{\bm\theta}$ & the \textbf{student} network (\cmd{resenc-pocket}) with weights $\bm\theta$ \\
+$z^{T}_{v,c}$, $z^{S}_{v,c}$ & teacher and student \emph{logits}: raw scores before softmax, at voxel $v$ for class $c$ \\
+$\tau$ & the \textbf{temperature} ($\tau\ge1$); larger $\tau$ makes probabilities softer \\
+$\lambda$ & how much the student listens to the teacher versus the labels, $0\le\lambda\le1$ \\
+$\beta$ & weight of the optional feature (attention) term \\
+$\mathcal{T}_j$ & the training cases of cross-validation fold $j$ \\
+$h^{T}_s$, $h^{S}_s$ & teacher and student encoder outputs at stage $s=1,\dots,S$ \\
+$\mathcal{D}_u$ & the unlabelled CT scans used by MISFIT (no LiTS scans) \\
+$\bm\Phi^\ast$, $\bm\phi^\ast$ & MISFIT-pretrained weights of the teacher (\cmd{resenc}) and of the student (\cmd{resenc-pocket}) \\
+\bottomrule
+\end{longtable}
+
+\subsection{Stage 1: the teacher}
+\textbf{Starting point.} nnFoundationCNN was pretrained as a masked autoencoder on 2.1 million CT, MRI and PET volumes: hidden $16^3$ cubes, 75\% masking, plain masked MSE. Call its weights $\bm\Phi_{\mathrm{nnF}}$. \textbf{MISFIT step 1:} MISFIT continues that pretraining on your unlabelled abdominal CT $\mathcal{D}_u$, starting from $\bm\Phi_{\mathrm{nnF}}$, so the teacher shifts from ``all of medical imaging'' to ``liver CT'':
+\begin{equation}
+\bm\Phi^\ast=\arg\min_{\bm\Phi}\ \frac{1}{|\mathcal{D}_u|}\sum_{p}\E_{\mathcal{A},\mathcal{H}}\left[\frac{\lVert M\had(R_{\bm\Phi}(x_{\mathrm{in}})-x)\rVert_2^2}{\lVert M\rVert_1}\right],\qquad \bm\Phi^{(0)}=\bm\Phi_{\mathrm{nnF}}, \label{eq:adapt}
+\end{equation}
+with $x_{\mathrm{in}}=(1-M)\had x+mM$ as in the paper: $M$ marks the hidden voxels, $m$ is the learned mask value, and $R_{\bm\Phi}$ is the reconstruction network. (An optional extra control, \textsc{teacher-nnf}, skips this step, $\bm\Phi^\ast=\bm\Phi_{\mathrm{nnF}}$, to measure what the adaptation adds.)
+
+\textbf{MISFIT step 2: the student's encoder.} MISFIT trains a \cmd{resenc-pocket} masked autoencoder from random weights on the same $\mathcal{D}_u$, with the same loss:
+\begin{equation}
+\bm\phi^\ast=\arg\min_{\bm\phi}\ \frac{1}{|\mathcal{D}_u|}\sum_{p}\E_{\mathcal{A},\mathcal{H}}\left[\frac{\lVert M\had(R_{\bm\phi}(x_{\mathrm{in}})-x)\rVert_2^2}{\lVert M\rVert_1}\right]. \label{eq:spre}
+\end{equation}
+This does not need the teacher, so it runs at the same time as the teacher's steps.
+
+\textbf{Fine-tuning on LiTS, one teacher per fold.} The encoder starts from $\bm\Phi^\ast$; MIST then minimizes its usual loss on fold $j$'s training cases:
+\begin{equation}
+\bm\psi_j^\ast=\arg\min_{\bm\psi}\ \E_{(x,y)\in\mathcal{T}_j}\Big[\mathcal{L}_{\mathrm{seg}}\big(f_{\bm\psi}(x),y\big)\Big],\qquad \bm\psi^{(0)}_{\mathrm{enc}}=\bm\Phi^\ast_{\mathrm{enc}}, \label{eq:teacher}
+\end{equation}
+where $\mathcal{L}_{\mathrm{seg}}=\tfrac12(\mathcal{L}_{\mathrm{CE}}+\mathcal{L}_{\mathrm{Dice}})$ is MIST's default Dice + cross-entropy loss.
+
+\begin{tcolorbox}[warn,title=No information leak: one teacher per fold]
+The student of fold $j$ is evaluated on the cases held out from $\mathcal{T}_j$. Its teacher must \emph{never} have trained on those cases, so the student of fold $j$ uses exactly $f_{\bm\psi_j^\ast}$, the teacher trained on $\mathcal{T}_j$. The distillation code checks that teacher and student use identical folds (\cmd{train\_paths.csv}) and identical patch size and spacing, and stops otherwise.
+\end{tcolorbox}
+
+\subsection{Stage 2: soft predictions}
+Softmax with temperature turns logits into probabilities:
+\begin{equation}
+p^{T}_{v,c}(\tau)=\frac{\exp(z^{T}_{v,c}/\tau)}{\sum_{k=1}^{C}\exp(z^{T}_{v,k}/\tau)},\qquad
+q^{S}_{v,c}(\tau)=\frac{\exp(z^{S}_{v,c}/\tau)}{\sum_{k=1}^{C}\exp(z^{S}_{v,k}/\tau)}. \label{eq:softmax}
+\end{equation}
+$\tau=1$ is the ordinary softmax. A larger $\tau$ divides the scores and flattens the probabilities, so the teacher's ``second choices'' become visible.
+
+\subsection{Stage 3: the distillation loss}
+The student is pulled towards the teacher's probabilities with the Kullback--Leibler divergence, voxel by voxel, averaged over the patch (Hinton \emph{et al.}, 2015):
+\begin{equation}
+\mathcal{L}_{\mathrm{KD}}=\frac{\tau^2}{V}\sum_{v=1}^{V}\sum_{c=1}^{C}p^{T}_{v,c}(\tau)\,\log\frac{p^{T}_{v,c}(\tau)}{q^{S}_{v,c}(\tau)}. \label{eq:kd}
+\end{equation}
+KL is 0 exactly when the student's probabilities equal the teacher's, and positive otherwise.
+
+\textbf{Why the factor $\tau^2$: a derivation.} Write $u_c=z^S_{v,c}$ for one voxel, $q_c=q^S_{v,c}(\tau)$ and $p_c=p^T_{v,c}(\tau)$. The teacher is fixed, so only the cross-entropy part of the KL depends on $u$: $\mathrm{KL}=\sum_c p_c\log p_c-\sum_k p_k\log q_k$. Since $\log q_k=u_k/\tau-\log\sum_m e^{u_m/\tau}$,
+\[
+\frac{\partial\log q_k}{\partial u_c}=\frac{\delta_{kc}-q_c}{\tau}
+\quad\Longrightarrow\quad
+\frac{\partial\,\mathrm{KL}}{\partial u_c}=-\sum_k p_k\,\frac{\delta_{kc}-q_c}{\tau}=\frac{q_c-p_c}{\tau},
+\]
+using $\sum_k p_k=1$. With the factor $\tau^2/V$ from~\eqref{eq:kd}:
+\begin{equation}
+\frac{\partial\mathcal{L}_{\mathrm{KD}}}{\partial z^{S}_{v,c}}=\frac{\tau}{V}\Big(q^{S}_{v,c}(\tau)-p^{T}_{v,c}(\tau)\Big). \label{eq:kdgrad}
+\end{equation}
+In words: each student score is pushed up where the student gives a class \emph{less} probability than the teacher, and down where it gives \emph{more}. Without $\tau^2$, the gradient would shrink like $1/\tau$ (and further, as the probabilities flatten) when $\tau$ grows; the factor keeps the distillation term on a comparable scale to the label loss whatever temperature is chosen.
+
+\subsection{Stage 4 (optional): feature distillation by attention transfer}\label{sec:at}
+The teacher's encoder stage $s$ has $c^T_s=\min(32\cdot2^{s-1},320)$ channels: 32, 64, 128, 256, 320, 320. The student's has 32 at every stage. The spatial sizes match, but the channel counts do not. \emph{Attention transfer} (Zagoruyko and Komodakis, 2017) compares a channel-free summary of each stage, so no extra learnable layers are needed:
+\begin{equation}
+A(h)=\mathrm{vec}\Big(\frac{1}{c}\sum_{i=1}^{c}h_i^{\,2}\Big),\qquad
+\hat A(h)=\frac{A(h)}{\lVert A(h)\rVert_2},\qquad
+\mathcal{L}_{\mathrm{AT}}=\frac{1}{S}\sum_{s=1}^{S}\big\lVert\hat A(h^{S}_s)-\hat A(h^{T}_s)\big\rVert_2^2 . \label{eq:at}
+\end{equation}
+$A(h)$ is a 3D ``heat map'' of where the encoder responds strongly at that stage. The student learns to look at the same places as the teacher.
+
+\subsection{Stage 5: the student's objective}
+For fold $j$, with the teacher frozen:
+\begin{equation}
+\bm\theta_j^\ast=\arg\min_{\bm\theta}\ \E_{(x,y)\in\mathcal{T}_j}\Big[(1-\lambda)\,\mathcal{L}_{\mathrm{seg}}\big(g_{\bm\theta}(x),y\big)+\lambda\,\mathcal{L}_{\mathrm{KD}}\big(f_{\bm\psi_j^\ast}(x),g_{\bm\theta}(x)\big)+\beta\,\mathcal{L}_{\mathrm{AT}}\Big]. \label{eq:student}
+\end{equation}
+\begin{itemize}
+\item $\lambda=0$, $\beta=0$ is ordinary MIST training: the baseline student.
+\item Only $\bm\theta$ changes. The teacher runs in evaluation mode with no gradients, so $\partial/\partial\bm\psi$ is never computed.
+\item Training uses MIST's usual machinery: AdamW, gradient clipping, mixed precision, deep supervision on the label loss.
+\item The student starts from its MISFIT-pretrained encoder, $\bm\theta^{(0)}_{\mathrm{enc}}=\bm\phi^\ast_{\mathrm{enc}}$ from Eq.~\eqref{eq:spre}; its decoder and output heads start random. (Control students start fully random.)
+\end{itemize}
+
+\subsection{Do we also need distillation inside MISFIT?}\label{sec:nokdmisfit}
+\textbf{No, not to make the weights transferable.} Two different things can be moved between networks:
+\begin{itemize}
+\item \textbf{Weights} can only be copied into a network with \emph{exactly the same layer shapes}. MISFIT's \cmd{resenc-pocket} (added by our patch) is built from MIST's own \cmd{ResEncUNet} with \cmd{use\_pocket\_model=True}, the same class MIST uses for its \cmd{resenc-pocket}. Every encoder layer has the same name and shape, so $\bm\phi^\ast_{\mathrm{enc}}$ loads directly into the MIST student. Likewise, the teacher's MISFIT \cmd{resenc} loads directly into MIST's \cmd{resenc}. Both lanes already have matching ``sockets''.
+\item \textbf{Knowledge} (behaviour) is what distillation moves, between networks of \emph{different} shapes, like the 102M teacher and the 1.8M student. It does not create transferable weights; it trains the small network to imitate the big one.
+\end{itemize}
+Analogy: copying weights is moving furniture into an identical room. Distillation is teaching someone in a smaller room to arrange theirs the same way.
+
+Making the \emph{teacher} a pocket model too would defeat the purpose: nnFoundationCNN's 2.1-million-scan knowledge lives in the full-width \cmd{resenc}, and it cannot be loaded into a narrower network.
+
+\textbf{A possible extension, not in the pilot.} One could additionally distil during MISFIT pretraining: while the student learns to fill in hidden cubes, also match the adapted teacher encoder's attention maps on the same scan,
+\begin{equation}
+\bm\phi^\ast_{\mathrm{KD}}=\arg\min_{\bm\phi}\ \E\Big[\mathcal{L}_{\mathrm{MAE}}(\bm\phi)+\gamma\,\frac{1}{S}\sum_{s}\big\lVert\hat A(h^{S}_s)-\hat A(h^{T}_s)\big\rVert_2^2\Big], \label{eq:maekd}
+\end{equation}
+with $\hat A$ from Eq.~\eqref{eq:at} and a weight $\gamma\ge0$. This needs new code inside MISFIT's trainer (no such code exists yet) and adds another setting to tune. Recommendation: first see whether \textsc{s-mae-kd} beats the controls; consider Eq.~\eqref{eq:maekd} only afterwards.
+
+\subsection{Stage 6: using the student}
+At prediction time only the student is used: $\hat y_v=\arg\max_c\,\mathrm{softmax}\big(g_{\bm\theta^\ast}(x)\big)_{v,c}$, with MIST's sliding window, flip averaging and 5-fold ensemble. The teacher is not needed after training. Cost: about 1.8M instead of about 102M parameters, roughly 57 times fewer.
+
+\subsection{The whole system in one box}
+\begin{tcolorbox}[key,title=Teacher--student pipeline]
+\begin{align*}
+\bm\Phi^\ast&=\text{MISFIT}(\bm\Phi_{\mathrm{nnF}},\mathcal{D}_u),\ \text{Eq.~\eqref{eq:adapt}} &&\text{teacher's encoder (MISFIT)}\\
+\bm\phi^\ast&=\text{MISFIT}(\text{random},\mathcal{D}_u),\ \text{Eq.~\eqref{eq:spre}} &&\text{student's encoder (MISFIT)}\\
+\bm\psi_j^\ast&=\arg\min_{\bm\psi}\E_{\mathcal{T}_j}[\mathcal{L}_{\mathrm{seg}}(f_{\bm\psi}(x),y)],\ \bm\psi^{(0)}_{\mathrm{enc}}=\bm\Phi^\ast_{\mathrm{enc}} &&\text{teacher, fold }j\\
+\bm\theta^{(0)}_{\mathrm{enc}}&=\bm\phi^\ast_{\mathrm{enc}},\ \ \bm\theta^{(0)}_{\mathrm{dec}}=\text{random} &&\text{student start}\\
+p^T&=\mathrm{softmax}(f_{\bm\psi_j^\ast}(x)/\tau),\quad q^S=\mathrm{softmax}(g_{\bm\theta}(x)/\tau) &&\text{soft predictions}\\
+\mathcal{L}&=(1-\lambda)\mathcal{L}_{\mathrm{seg}}+\lambda\,\tfrac{\tau^2}{V}\textstyle\sum_v\mathrm{KL}(p^T_v\Vert q^S_v)+\beta\mathcal{L}_{\mathrm{AT}} &&\text{student loss}\\
+\bm\theta_j^\ast&=\arg\min_{\bm\theta}\E_{\mathcal{T}_j}[\mathcal{L}] &&\text{distilled student, fold }j\\
+\hat y&=\arg\max\ \mathrm{softmax}\big(g_{\bm\theta^\ast}(x)\big) &&\text{used at prediction}
+\end{align*}
+\end{tcolorbox}
+
+\subsection{A worked example with numbers}
+One voxel, three classes (background, liver, tumor), $\tau=2$.
+\begin{itemize}
+\item Teacher logits $z^T=(2,\,1,\,-1)$. Ordinary softmax ($\tau=1$): $(0.705,\,0.260,\,0.035)$. Softened ($\tau=2$): $p^T=(0.547,\,0.332,\,0.122)$. The second and third choices are now visible.
+\item Student logits $z^S=(0.5,\,0.5,\,0)$, softened: $q^S=(0.360,\,0.360,\,0.280)$.
+\item $\mathrm{KL}(p^T\Vert q^S)=0.547\ln\tfrac{0.547}{0.360}+0.332\ln\tfrac{0.332}{0.360}+0.122\ln\tfrac{0.122}{0.280}\approx0.0997$, so $\tau^2\cdot\mathrm{KL}\approx0.399$.
+\item Gradient~\eqref{eq:kdgrad} with $V=1$: $\tau(q^S-p^T)=(-0.373,\ 0.057,\ 0.317)$. A downhill step therefore \emph{raises} the background score and \emph{lowers} the tumor score, moving the student towards the teacher.
+\end{itemize}
+
+%=====================================================================
+\section{Experimental design for the pilot}\label{sec:design}
+MISFIT is part of the \emph{method}. The comparison runs below are not optional steps; they are the controls that show what each module contributes.
+\begin{longtable}{@{}>{\raggedright}p{3.6cm}>{\raggedright}p{3.0cm}>{\centering}p{1.2cm}>{\centering}p{1.3cm}p{5.8cm}@{}}
+\toprule
+Arm (run folder) & Network & MISFIT & Teacher & Purpose \\ \midrule
+\textsc{teacher} (\cmd{teacher}) & \cmd{resenc}, $\approx$102M & \checkmark & -- & upper reference; nnFoundationCNN adapted by MISFIT, then MIST \\
+\textsc{s-base} (\cmd{student-base}) & \cmd{resenc-pocket}, $\approx$1.8M & -- & -- & plain MIST baseline \\
+\textsc{s-mae} (\cmd{student-mae}) & \cmd{resenc-pocket} & \checkmark & -- & MISFIT's effect alone \\
+\textsc{s-kd} (\cmd{student-kd}) & \cmd{resenc-pocket} & -- & \checkmark & distillation's effect alone \\
+\textbf{\textsc{s-mae-kd}} (\cmd{student-mae-kd}) & \cmd{resenc-pocket} & \checkmark & \checkmark & \textbf{the full MIST + MISFIT method} \\
+\bottomrule
+\end{longtable}
+\textbf{Main question:} does \textsc{s-mae-kd} reach a lower Dice loss and a higher tumor Dice and lesion F1 than \textsc{s-base}, and how close does it get to \textsc{teacher}? \textsc{s-mae} and \textsc{s-kd} show whether each module helps on its own, and whether together they add up. That MISFIT helps is the hypothesis being tested, not a known result.
+
+\begin{tcolorbox}[warn,title=Design rules that keep the comparison fair]
+\begin{enumerate}[leftmargin=14pt,itemsep=1pt]
+\item Same preprocessed data, folds, patch size, spacing, epochs, and MIST version for every arm (the plan job enforces this).
+\item One teacher per fold (above).
+\item \textbf{Label fractions:} if you also train with 10\%, 25\%, \ldots\ of the labels, the teacher of that run must be trained on the \emph{same} reduced label set. Otherwise the student benefits indirectly from labels it is not supposed to have. MIST has no label-fraction flag, so each fraction needs its own reduced dataset and analysis; plan this before running.
+\item Choose $\lambda$, $\tau$, $\beta$ on the cross-validation folds only, and report how they were chosen. Reasonable starting values: $\lambda=0.5$, $\tau=2$, $\beta=0$.
+\item \textbf{No LiTS scans in the unlabelled set $\mathcal{D}_u$.} MIST's cross-validation evaluates every LiTS case in some fold, so a LiTS image seen during MISFIT pretraining would have been seen before its own evaluation.
+\item \textbf{Same intensity scale.} MISFIT normalizes each scan itself (\cmd{--normalization-policy}), while MIST uses its own CT window and statistics from \cmd{mist\_analyze}. \textbf{TBD:} check in the smoke test that the two give similar intensity ranges for the same scan; otherwise the pretrained encoder sees differently scaled numbers when fine-tuned.
+\end{enumerate}
+\end{tcolorbox}
+
+%=====================================================================
+\section{The code to add}
+Folder \cmd{Teacher\_Student/code/}.
+
+\subsection{MISFIT: a \texttt{resenc-pocket} pretraining model}
+\cmd{add\_misfit\_resenc\_pocket.py} edits an installed MISFIT 0.2.0-alpha:
+\begin{itemize}
+\item it adds a \cmd{use\_pocket\_model} switch to MISFIT's ResEnc MAE model and passes it to MIST's \cmd{ResEncUNet}, which already supports it;
+\item it registers the name \cmd{resenc-pocket}.
+\end{itemize}
+It refuses to run, changing nothing, if the files do not look as expected, and it does nothing if run twice. I tested it on a copy of the real MISFIT source. It is needed for the student's MISFIT step; the teacher uses MISFIT's existing \cmd{resenc}.
+
+\subsection{MIST: the distillation trainer}
+\cmd{mist\_kd/} is a small Python package:
+\begin{itemize}
+\item \cmd{distill\_trainer.py}: \cmd{DistillTrainer}, a subclass of MIST's \cmd{Patch3DTrainer}. For each fold it loads the frozen teacher \cmd{models/fold\_<j>.pt}, and in every training step adds Eqs.~\eqref{eq:kd} and~\eqref{eq:at} to MIST's loss as in Eq.~\eqref{eq:student}.
+\item \cmd{train\_distill.py}: the command \cmd{python -m mist\_kd.train\_distill}. It accepts \emph{every} \cmd{mist\_train} flag, because it reuses MIST's own command-line code and only swaps in the new trainer.
+\item Settings come from environment variables: \cmd{MIST\_KD\_TEACHER\_RESULTS}, \cmd{MIST\_KD\_LAMBDA}, \cmd{MIST\_KD\_TAU}, \cmd{MIST\_KD\_FEATURE\_WEIGHT}.
+\end{itemize}
+The core of the training step:
+\begin{lstlisting}[language=Python]
+with hardware.autocast_context(amp_enabled):
+    output = model(image)                      # student, trainable
+    with torch.no_grad():
+        teacher_out = teacher(image)           # frozen teacher of this fold
+seg_loss = criterion(y_true=label, y_pred=student_logits, ...)   # MIST's dice_ce
+log_q = F.log_softmax(student_logits / tau, dim=1)
+log_p = F.log_softmax(teacher_logits.float() / tau, dim=1)
+kd_loss = F.kl_div(log_q, log_p, log_target=True,
+                   reduction="none").sum(dim=1).mean() * tau**2  # Eq. (T4)
+loss = (1 - lam) * seg_loss + lam * kd_loss   # + beta * at_loss  (Eq. T7)
+\end{lstlisting}
+It was written against MIST 3.0.0rc0. Re-check \cmd{Patch3DTrainer.training\_step} and \cmd{BaseTrainer.train\_fold} if you change MIST versions.
+
+\subsection{Smoke test before real runs}\label{sec:smoke}
+On one GPU, with 2--3 LiTS cases:
+\begin{enumerate}
+\item build the image (Section~\ref{sec:image}); the build already checks that everything imports and that \cmd{resenc-pocket} is registered;
+\item run 2 epochs of MISFIT \cmd{resenc} pretraining from nnFoundationCNN and 2 epochs of MISFIT \cmd{resenc-pocket} pretraining;
+\item train a teacher for one fold with \cmd{--epochs 2} from the MISFIT teacher encoder, and check that \cmd{mist\_train} reports no skipped encoder weights;
+\item run \cmd{python -m mist\_kd.train\_distill \ldots --epochs 2} for the same fold from the MISFIT student encoder; check again for no skipped weights, that the loss is finite, and that \cmd{models/fold\_0.pt} appears;
+\item compare the intensity range of one scan after MISFIT's and after MIST's normalization.
+\end{enumerate}
+
+%=====================================================================
+\section{Kubernetes in plain words}
+\begin{longtable}{@{}>{\raggedright\bfseries}p{4.4cm}p{11.2cm}@{}}
+\toprule
+Container image & A sealed box with the operating system, Python, PyTorch, MIST, MISFIT and our code. Every job runs the same box, so results are reproducible. \\
+Registry & An online shelf for images (Docker Hub, GitHub Container Registry, a cloud registry). The cluster downloads the image from it. \\
+Kubernetes cluster & A group of computers (\emph{nodes}), some with GPUs, managed as one. \\
+Pod & One running copy of a container on one node, with the GPUs, CPUs and memory you ask for. \\
+Job & ``Run this pod until it finishes successfully, and retry if it fails.'' Ideal for training. \\
+Indexed Job & A Job that runs $N$ pods numbered $0\ldots N-1$; each gets its number in \cmd{JOB\_COMPLETION\_INDEX}. We use it for one fold per pod. \\
+PersistentVolumeClaim & A shared disk that survives pods. All jobs read and write \cmd{/work} on it. ReadWriteMany (RWX) lets several pods use it at once. \\
+Namespace & A named folder for your objects (here \cmd{mist-kd}). \\
+\cmd{kubectl} & The command-line tool that sends job files (YAML) to the cluster. \\
+GPU device plugin & The cluster add-on (for example NVIDIA's GPU Operator) that lets a pod request \cmd{nvidia.com/gpu: 1}. \\
+\bottomrule
+\end{longtable}
+
+%=====================================================================
+\section{Step-by-step execution on Kubernetes}
+
+\subsection{Prerequisites}
+\begin{itemize}
+\item A Kubernetes cluster with NVIDIA GPU nodes and the NVIDIA device plugin or GPU Operator installed. Ask your cluster administrator, or use a managed service (EKS, GKE, AKS).
+\item A ReadWriteMany storage class (NFS, CephFS, AWS EFS, GCP Filestore, Azure Files) with space for the data, preprocessed arrays and results. Put its name in \cmd{k8s/00-namespace-storage.yaml}.
+\item \cmd{kubectl} configured for the cluster, and Docker (or another builder) on your machine.
+\item A container registry you can push to.
+\end{itemize}
+
+\subsection{Build and push the image}\label{sec:image}
+From the \cmd{Teacher\_Student} folder:
+\begin{lstlisting}
+docker build -f docker/Dockerfile -t REGISTRY/mist-misfit-kd:0.1 .
+docker push REGISTRY/mist-misfit-kd:0.1
+\end{lstlisting}
+The Dockerfile starts from the official \cmd{mistmedical/mist} image, which has the right cuDNN, a C compiler, and support for numeric user IDs. It adds MISFIT 0.2.0-alpha, the \cmd{resenc-pocket} patch, and \cmd{mist\_kd}, then checks that they import. \textbf{TBD:} set the base-image tag to the exact MIST version you pin for the whole study.
+
+\subsection{Put the data on the shared volume}
+After applying \cmd{00-namespace-storage.yaml}, copy the data onto the volume, for example with a temporary pod and \cmd{kubectl cp}, or through your storage system:
+\begin{itemize}
+\item \cmd{/work/data/liver\_mist/}: LiTS in MIST format. Use \cmd{mist\_convert\_msd} on the Decathlon \emph{Task03\_Liver} folder if needed.
+\item \cmd{/work/data/unlabeled.csv} (required, for both MISFIT steps): one \cmd{path} column (plus an optional \cmd{group} column) listing unlabelled NIfTI abdominal CT scans, none of them from LiTS. \textbf{TBD:} the source and number of scans $N_u$.
+\end{itemize}
+
+\subsection{The jobs, in order}
+\begin{longtable}{@{}>{\raggedright}p{4.6cm}>{\raggedright}p{6.2cm}>{\raggedright}p{1.6cm}p{2.8cm}@{}}
+\toprule
+File & What it does & GPUs & Needs \\ \midrule
+\cmd{00-namespace-storage} & namespace \cmd{mist-kd}, shared volume \cmd{mist-work} & -- & -- \\
+\cmd{01-download-nnfoundation} & downloads \cmd{checkpoint\_final.pth} from Hugging Face & -- & internet \\
+\cmd{02-mist-plan} & \cmd{mist\_analyze}; fixes spacing $1^3$ mm, patch $128^3$, batch 2, precision, compile off; \cmd{mist\_preprocess}; copies one config to every run folder & -- (CPU) & LiTS on volume \\
+\cmd{03-misfit-index} & MISFIT: indexes the unlabelled scans & -- (CPU) & \cmd{unlabeled.csv} \\
+\cmd{04-misfit-teacher-adapt} & MISFIT: continued MAE pretraining of the teacher, Eq.~\eqref{eq:adapt} & 4 (one node) & 01, 03 \\
+\cmd{05-teacher-train} & MIST: teacher \cmd{resenc} from the 04 encoder, Indexed Job, 5 pods = 5 folds & 1 per pod & 02, 04 \\
+\cmd{06-finalize} & MIST: \cmd{mist\_finalize}; once per run folder & 1 & all folds done \\
+\cmd{07-misfit-student-pretrain} & MISFIT: MAE pretraining of the student \cmd{resenc-pocket}, Eq.~\eqref{eq:spre} & 2 & 03 \\
+\cmd{08-student-base} & \textsc{s-base}: plain MIST & 1 per pod & 02 \\
+\cmd{09-student-mae} & \textsc{s-mae}: MIST from the 07 encoder & 1 per pod & 02, 07 \\
+\cmd{10-student-kd} & \textsc{s-kd}: MIST + teacher & 1 per pod & 05 finished \\
+\cmd{11-student-mae-kd} & \textsc{s-mae-kd}: MIST from the 07 encoder + teacher (main) & 1 per pod & 05, 07 \\
+\cmd{12-rank} & MIST: \cmd{mist\_rank} with Wilcoxon tests & -- & all finalized \\
+\bottomrule
+\end{longtable}
+
+\textbf{Run everything:}
+\begin{lstlisting}
+cd k8s
+REGISTRY=myregistry.example.com/me ./run_pipeline.sh
+\end{lstlisting}
+The script applies each file, replacing the \cmd{REGISTRY} placeholder, and waits with \cmd{kubectl wait --for=condition=complete} only for what the next step needs. Order: planning and indexing; then both MISFIT jobs and \textsc{s-base} at once; the teacher as soon as its MISFIT job ends, and \textsc{s-mae} as soon as the student's MISFIT job ends; then \textsc{s-kd} and \textsc{s-mae-kd} once the teacher is finished; finally finalize and rank. Pods that find no free GPU simply wait (\emph{Pending}) until one frees up.
+
+\textbf{GPU budget.} Compared with the earlier design, MISFIT adds two pretraining jobs and two more student arms (5 folds each). The students are small, so most of the cost is the teacher and its MISFIT job.
+
+\textbf{Or step by step, by hand:}
+\begin{lstlisting}
+kubectl apply -f 00-namespace-storage.yaml
+sed "s#REGISTRY/#myregistry.example.com/me/#" 05-teacher-train.yaml | kubectl apply -f -
+kubectl -n mist-kd get pods                       # see the 5 fold pods
+kubectl -n mist-kd logs -f teacher-train-0-xxxxx  # follow fold 0
+kubectl -n mist-kd wait --for=condition=complete job/teacher-train --timeout=168h
+\end{lstlisting}
+
+\subsection{How the job files are built (what to change)}
+\begin{itemize}
+\item \textbf{One fold per pod.} \cmd{completionMode: Indexed}, \cmd{completions: 5}, and \cmd{--folds \$JOB\_COMPLETION\_INDEX}. This is MIST's documented one-fold-per-node mode: all pods share one results folder, and \cmd{mist\_finalize} merges them at the end.
+\item \textbf{Scaling.} \cmd{parallelism} is how many folds run at once. Set it to the number of GPUs you may use; with \cmd{parallelism: 2} the 5 folds run two at a time. For more GPUs per fold, raise \cmd{nvidia.com/gpu}; MIST uses every GPU it sees (DDP). MISFIT jobs use \cmd{torchrun --nproc\_per\_node}; for several nodes, add \cmd{--nnodes}, \cmd{--node\_rank}, and \cmd{--master\_addr} as in MISFIT's Kubernetes notes, or use a JobSet or Kubeflow PyTorchJob.
+\item \textbf{Restarts.} \cmd{restartPolicy: OnFailure} with \cmd{backoffLimit}. Each pod adds \cmd{--resume} if a checkpoint already exists (\cmd{checkpoints/fold\_<j>\_checkpoint.pt} for MIST; \cmd{checkpoints/checkpoint.pt} for MISFIT). Interrupted runs continue instead of restarting.
+\item \textbf{Shared memory.} MIST's data loader passes batches through \cmd{/dev/shm} (about 1.5 GiB per GPU for a $128^3$ patch with 4 workers). The pods mount a memory-backed \cmd{emptyDir} there.
+\item \textbf{User and temp files.} Pods run as user 1000, which the MIST image supports. \cmd{TMPDIR=/tmp} (short and local, as MIST requires), and the compiler cache is in \cmd{/tmp/triton}.
+\item \textbf{GPU type.} Uncomment \cmd{nodeSelector} to pin a GPU model. The teacher needs more memory than the student; reduce the patch size if it runs out of memory.
+\item \textbf{Clean-up.} \cmd{ttlSecondsAfterFinished} deletes finished jobs after a day; results stay on the volume.
+\end{itemize}
+
+\subsection{Monitoring and results}
+\begin{itemize}
+\item Progress: \cmd{kubectl -n mist-kd get jobs,pods}; logs with \cmd{kubectl logs}.
+\item TensorBoard logs are written under each run folder. Mount the volume in a small TensorBoard pod, or copy the logs out.
+\item Final results: \cmd{/work/runs/<run>/results.csv} per arm, and \cmd{/work/runs/ranking/} with the summary, per-metric ranking, and pairwise significance.
+\end{itemize}
+
+\subsection{Troubleshooting}
+\begin{longtable}{@{}>{\raggedright}p{5.2cm}p{10.4cm}@{}}
+\toprule
+Symptom & Fix \\ \midrule
+Pod stuck in \emph{Pending} & no free GPU or wrong node selector: \cmd{kubectl describe pod}; lower \cmd{parallelism}. \\
+\cmd{CUDA out of memory} & smaller patch (keep it the same for teacher and student, divisible by 32 and 16) or a larger GPU. \\
+\cmd{AF\_UNIX path too long} & \cmd{TMPDIR} must be short and local (\cmd{/tmp}); already set. \\
+Data loader crashes / bus error & \cmd{/dev/shm} too small: raise the \cmd{dshm} \cmd{sizeLimit}. \\
+``Teacher and student \ldots differ'' & the distillation code found different folds, patch or spacing: re-copy \cmd{/work/runs/base/config.json} and \cmd{*paths.csv}. \\
+``No teacher model for fold $j$'' & run \cmd{05-teacher-train} to completion first. \\
+MISFIT multi-GPU hangs at start & see MISFIT's notes: \cmd{NCCL\_P2P\_LEVEL=NVL} or \cmd{NCCL\_P2P\_DISABLE=1}. \\
+\bottomrule
+\end{longtable}
+
+%=====================================================================
+\section{Checklist and effect on the paper}
+\begin{enumerate}
+\item Decide: MIST version (3.0 needed for \cmd{resenc-pocket}), spacing and patch, the unlabelled data source and $N_u$, MISFIT epochs, label fractions, $\lambda$, $\tau$, $\beta$.
+\item Build the image; smoke test (Section~\ref{sec:smoke}).
+\item Copy the data; run \cmd{run\_pipeline.sh}.
+\item Compare \textsc{s-mae-kd} with \textsc{s-base}, \textsc{s-mae}, \textsc{s-kd} and \textsc{teacher}.
+\end{enumerate}
+
+\begin{tcolorbox}[idea,title={Update, 20 November 2026: the paper now describes this design}]
+\cmd{Paper\_Draft/main.pdf} (version 3) and \cmd{Paper\_Explained\_Simply.pdf} were rewritten for the design in this guide. The note below is kept for history.
+\end{tcolorbox}
+\begin{tcolorbox}[warn,title=(Historical) The paper draft did not yet describe this design]
+The current draft describes a 24-channel pocket network with MISFIT pretraining. Switching to a MISFIT-adapted \cmd{resenc} teacher and a MISFIT-pretrained, distilled \cmd{resenc-pocket} student changes the title and framing, the compared arms (Table I), the architecture section, Fig.~2, the appendix formalism, Table II, and \cmd{settings.tex}. The formalism in Section~\ref{sec:math} can become the new appendix.
+\end{tcolorbox}
+
+\section*{Sources}
+\begin{itemize}[itemsep=1pt]
+\item MIST 3.0.0rc0 source and docs: \cmd{mist/training/trainers/patch\_3d\_trainer.py}, \cmd{base\_trainer.py}, \cmd{mist/models/resenc/}, \cmd{mist/models/model\_loader.py}, \cmd{docs/usage.md} (\cmd{mist\_finalize}, one fold per node, \cmd{mist\_rank}), \cmd{docs/advanced\_topics.md} (Docker, \cmd{/dev/shm}, checkpoints from other frameworks), \cmd{CHANGELOG.md} (3.0.0rc0, \cmd{resenc-pocket}).
+\item MISFIT 0.2.0-alpha source and docs: \cmd{misfit/models/resenc/}, \cmd{docs/advanced\_topics.md} (Starting from nnFoundation; Multi-node training; Kubernetes).
+\item G. Hinton, O. Vinyals, J. Dean, ``Distilling the knowledge in a neural network,'' arXiv:1503.02531, 2015.
+\item S. Zagoruyko, N. Komodakis, ``Paying more attention to attention,'' ICLR 2017.
+\item nnFoundationCNN: \url{https://huggingface.co/MIC-DKFZ/nnFoundationCNN} (Harsy \textit{et al.}, 2026, arXiv:2609.26924, as cited by MIST).
+\item Kubernetes Jobs and Indexed Jobs: \url{https://kubernetes.io/docs/concepts/workloads/controllers/job/}.
+\end{itemize}
+\end{document}

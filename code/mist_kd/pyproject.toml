@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mist-kd"
+version = "0.1.0"
+description = "Teacher-student knowledge distillation for MIST segmentation models."
+requires-python = ">=3.10"
+# MIST itself is installed separately (pinned in the Dockerfile).
+dependencies = ["pandas", "numpy"]
+
+[project.scripts]
+mist_train_distill = "mist_kd.train_distill:main"
+mist_train_subset = "mist_kd.train_subset:main"
+mist_kd_label_subset = "mist_kd.label_subset:main"
+
+[tool.setuptools.packages.find]
+include = ["mist_kd*"]

@@ -1,0 +1,46 @@
+# REQUIRED (MISFIT step 3 of 3): MAE-pretrain the STUDENT (resenc-pocket,
+# added to MISFIT by add_misfit_resenc_pocket.py in the image) on unlabeled CT,
+# at the SAME spacing and patch as MIST. MISFIT's resenc-pocket wraps MIST's
+# own ResEncUNet(use_pocket_model=True), so encoder_weights.pt has exactly the
+# shapes MIST's resenc-pocket expects: direct weight transfer, no distillation
+# needed. Output used by 09-student-mae and 11-student-mae-kd.
+# Runs in parallel with 04/05 (it does not need the teacher).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: misfit-student-pretrain
+  namespace: mist-kd
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              R=/work/runs/misfit-student
+              RESUME=""; [ -f "$R/checkpoints/checkpoint.pt" ] && RESUME="--resume"
+              torchrun --nproc_per_node="${NUM_GPUS}" -m misfit.cli.train_entrypoint \
+                --index /work/data/unlabeled_index.parquet --results "$R" \
+                --model resenc-pocket --patch-size 128 128 128 \
+                --target-spacing 1 1 1 $RESUME
+          env:
+            - {name: NUM_GPUS, value: "2"}
+            - {name: TMPDIR, value: /tmp}
+          resources:
+            limits: {nvidia.com/gpu: 2}
+            requests: {cpu: "16", memory: 64Gi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 16Gi}

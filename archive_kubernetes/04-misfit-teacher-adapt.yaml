@@ -1,0 +1,48 @@
+# REQUIRED (MISFIT step 2 of 3): adapt the TEACHER to abdominal CT by
+# continuing nnFoundationCNN's MAE pretraining on your unlabeled scans (MISFIT
+# docs, "Starting from nnFoundation"): resenc, patch >= 128^3, z_score_only,
+# masked_mse, no --target-spacing. Output used by 05-teacher-train:
+#   /work/runs/misfit-teacher/models/encoder_weights.pt + config.json
+# Uses all GPUs of one node via torchrun; --resume continues after a restart.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: misfit-teacher-adapt
+  namespace: mist-kd
+spec:
+  backoffLimit: 6
+  ttlSecondsAfterFinished: 86400
+  template:
+    spec:
+      restartPolicy: OnFailure
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      # nodeSelector: {nvidia.com/gpu.product: TBD}   # pick a GPU type if needed
+      containers:
+        - name: main
+          image: REGISTRY/mist-misfit-kd:0.1
+          command: ["bash", "-lc"]
+          args:
+            - |
+              set -euo pipefail
+              R=/work/runs/misfit-teacher
+              RESUME=""; [ -f "$R/checkpoints/checkpoint.pt" ] && RESUME="--resume"
+              torchrun --nproc_per_node="${NUM_GPUS}" -m misfit.cli.train_entrypoint \
+                --index /work/data/unlabeled_index.parquet --results "$R" \
+                --model resenc --patch-size 128 128 128 \
+                --normalization-policy z_score_only --loss masked_mse \
+                --init-weights /work/models/nnFoundationCNN/checkpoint_final.pth \
+                --epochs 100 --steps-per-epoch 250 $RESUME
+          env:
+            - {name: NUM_GPUS, value: "4"}
+            - {name: TMPDIR, value: /tmp}
+          resources:
+            limits: {nvidia.com/gpu: 4}
+            requests: {cpu: "32", memory: 128Gi}
+          volumeMounts:
+            - {name: work, mountPath: /work}
+            - {name: dshm, mountPath: /dev/shm}
+      volumes:
+        - name: work
+          persistentVolumeClaim: {claimName: mist-work}
+        - name: dshm
+          emptyDir: {medium: Memory, sizeLimit: 32Gi}
